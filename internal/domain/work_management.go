@@ -79,6 +79,63 @@ func RequiredWorkItemFields() []WorkItemField {
 	return append([]WorkItemField(nil), requiredWorkItemFields...)
 }
 
+// CanonicalWorkItemField is one field LoopForge provisions in an external
+// table. Provisioning only creates missing fields; it never renames or deletes
+// an existing column.
+type CanonicalWorkItemField struct {
+	Field    WorkItemField `json:"field"`
+	Name     string        `json:"name"`
+	Required bool          `json:"required"`
+}
+
+var canonicalWorkItemFields = []CanonicalWorkItemField{
+	{WorkItemFieldBusinessKey, "业务唯一键", true},
+	{WorkItemFieldTitle, "标题", true},
+	{WorkItemFieldStatus, "外部业务状态", true},
+	{WorkItemFieldDescription, "描述", false},
+	{WorkItemFieldPriority, "优先级", false},
+	{WorkItemFieldAssignee, "负责人", false},
+	{WorkItemFieldAcceptanceCriteria, "验收标准", false},
+	{WorkItemFieldRepository, "关联仓库", false},
+	{WorkItemFieldExternalURL, "外部链接", false},
+}
+
+// CanonicalWorkItemFields returns the fields a Management Connection needs in
+// its external table, in provisioning order.
+func CanonicalWorkItemFields() []CanonicalWorkItemField {
+	return append([]CanonicalWorkItemField(nil), canonicalWorkItemFields...)
+}
+
+// CanonicalWorkItemFieldName returns the canonical external name of a semantic
+// field, if the field is provisioned automatically.
+func CanonicalWorkItemFieldName(field WorkItemField) (string, bool) {
+	for _, item := range canonicalWorkItemFields {
+		if item.Field == field {
+			return item.Name, true
+		}
+	}
+	return "", false
+}
+
+// ManagementFieldProvisionStatus reports whether provisioning will reuse an
+// existing field or create it.
+type ManagementFieldProvisionStatus string
+
+const (
+	ManagementFieldProvisionReuse  ManagementFieldProvisionStatus = "reuse"
+	ManagementFieldProvisionCreate ManagementFieldProvisionStatus = "create"
+)
+
+// ManagementFieldProvision is one row of the field provisioning preview.
+type ManagementFieldProvision struct {
+	Field             WorkItemField                  `json:"field"`
+	Name              string                         `json:"name"`
+	Required          bool                           `json:"required"`
+	Status            ManagementFieldProvisionStatus `json:"status"`
+	ExternalFieldID   string                         `json:"externalFieldId,omitempty"`
+	ExternalFieldType string                         `json:"externalFieldType,omitempty"`
+}
+
 // ManagementFieldMapping maps one semantic Work Item field to an external
 // field name. ExternalFieldID caches the platform field id; the configuration
 // is edited by name because field ids are not user-facing.

@@ -63,7 +63,7 @@ func newFakeFeishu(t *testing.T) *fakeFeishu {
 }
 
 func (f *fakeFeishu) handle(w http.ResponseWriter, r *http.Request) {
-	key := classifyPath(r.URL.Path)
+	key := classifyPath(r.Method, r.URL.Path)
 	body, _ := io.ReadAll(r.Body)
 	record := recordedRequest{Key: key, Method: r.Method, Path: r.URL.Path, Query: r.URL.Query()}
 	if len(body) > 0 {
@@ -80,6 +80,15 @@ func (f *fakeFeishu) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	def := f.defaults[key]
 	f.mu.Unlock()
+	if key == "field_create" {
+		name, _ := record.Body["field_name"].(string)
+		if strings.TrimSpace(name) == "" {
+			name = "新字段"
+		}
+		def = map[string]any{"code": 0, "msg": "ok", "data": map[string]any{
+			"field": map[string]any{"field_id": "fld-" + name, "field_name": name, "type": 1},
+		}}
+	}
 
 	if key == "" {
 		http.NotFound(w, r)
@@ -105,7 +114,7 @@ func (f *fakeFeishu) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func classifyPath(path string) string {
+func classifyPath(method, path string) string {
 	switch {
 	case strings.Contains(path, "/auth/v3/tenant_access_token/internal"):
 		return "token"
@@ -117,6 +126,8 @@ func classifyPath(path string) string {
 		return "batch_update"
 	case strings.Contains(path, "/subscribe"):
 		return "subscribe"
+	case method == http.MethodPost && strings.HasSuffix(path, "/fields"):
+		return "field_create"
 	case strings.HasSuffix(path, "/fields"):
 		return "fields"
 	}
@@ -751,5 +762,77 @@ func TestFeishuReadRecordForProjectionResolvesProjectOverride(t *testing.T) {
 	record, err := adapter.ReadRecordForProjection(context.Background(), testConnection(), "rec-1")
 	if err != nil || record.ProjectID != "proj-other" {
 		t.Fatalf("project override = %+v %v", record, err)
+	}
+}
+
+func TestFeishuPreviewAndProvisionCanonicalFields(t *testing.T) {
+	fake := newFakeFeishu(t)
+	fake.setDefault("fields", fakeFields("标题"))
+	adapter, _ := newTestAdapter(t, fake, &fakeMappingSource{})
+	ctx := context.Background()
+	conn := testConnection()
+
+	preview, err := adapter.PreviewFieldProvisioning(ctx, conn)
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if len(preview) != len(domain.CanonicalWorkItemFields()) {
+		t.Fatalf("preview rows = %d", len(preview))
+	}
+	byField := map[domain.WorkItemField]domain.ManagementFieldProvision{}
+	for _, row := range preview {
+		byField[row.Field] = row
+	}
+	if got := byField[domain.WorkItemFieldTitle]; got.Status != domain.ManagementFieldProvisionReuse || got.ExternalFieldID != "fld-标题" {
+		t.Fatalf("title row = %+v", got)
+	}
+	if got := byField[domain.WorkItemFieldBusinessKey]; got.Status != domain.ManagementFieldProvisionCreate || !got.Required {
+		t.Fatalf("business key row = %+v", got)
+	}
+
+	mappings, err := adapter.ProvisionFields(ctx, conn)
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if len(mappings) != len(domain.CanonicalWorkItemFields()) {
+		t.Fatalf("mappings = %d", len(mappings))
+	}
+	if got := fake.callCount("field_create"); got != len(domain.CanonicalWorkItemFields())-1 {
+		t.Fatalf("create calls = %d", got)
+	}
+	bySemantic := map[domain.WorkItemField]domain.ManagementFieldMapping{}
+	for _, mapping := range mappings {
+		bySemantic[mapping.Field] = mapping
+	}
+	if got := bySemantic[domain.WorkItemFieldBusinessKey]; got.ExternalFieldName != "业务唯一键" || got.ExternalFieldID != "fld-业务唯一键" {
+		t.Fatalf("business key mapping = %+v", got)
+	}
+	if got := bySemantic[domain.WorkItemFieldTitle]; got.ExternalFieldName != "标题" || got.ExternalFieldID != "fld-标题" {
+		t.Fatalf("title mapping = %+v", got)
+	}
+
+	names := make([]string, 0, len(domain.CanonicalWorkItemFields()))
+	for _, item := range domain.CanonicalWorkItemFields() {
+		names = append(names, item.Name)
+	}
+	fake.setDefault("fields", fakeFields(names...))
+	before := fake.callCount("field_create")
+	if _, err := adapter.ProvisionFields(ctx, conn); err != nil {
+		t.Fatalf("second provision: %v", err)
+	}
+	if fake.callCount("field_create") != before {
+		t.Fatalf("provision is not idempotent")
+	}
+}
+
+func TestFeishuValidateRejectsUninitializedSchema(t *testing.T) {
+	fake := newFakeFeishu(t)
+	adapter, _ := newTestAdapter(t, fake, &fakeMappingSource{})
+	readiness, _, err := adapter.ValidateAndResolve(context.Background(), testConnection())
+	if err == nil {
+		t.Fatal("expected uninitialized schema error")
+	}
+	if readiness.State != domain.ManagementReadinessNotReady || !strings.Contains(UserMessage(err), "尚未初始化表结构") {
+		t.Fatalf("readiness=%+v err=%v", readiness, err)
 	}
 }

@@ -93,6 +93,13 @@
 #repositoriesView .wm-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--hui-muted); }
 #systemConfigView .wm-empty,
 #repositoriesView .wm-empty { margin: 0; padding: 6px 0; font-size: 12.5px; color: var(--hui-muted); }
+#systemConfigView .wm-field-preview { display: grid; gap: 8px; }
+#systemConfigView .wm-field-preview-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 10px; border: 1px solid var(--hui-border-soft); border-radius: 9px; background: var(--hui-canvas); }
+#systemConfigView .wm-field-preview-row > div:first-child { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+#systemConfigView .wm-field-preview-row b { font: 500 13px/1.35 var(--hui-sans); color: var(--hui-text); }
+#systemConfigView .wm-field-preview-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+#systemConfigView .wm-field-preview-meta code { font-size: 11px; color: var(--hui-muted); }
+#systemConfigView .wm-required { font-size: 11px; color: var(--hui-muted); }
 #systemConfigView .wm-loading,
 #repositoriesView .wm-loading { display: flex; align-items: center; gap: 8px; padding: 18px; border: 1px solid var(--hui-border); border-radius: 14px; background: var(--hui-surface); color: var(--hui-muted); font-size: 13px; }
 #systemConfigView .wm-notice,

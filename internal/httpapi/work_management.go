@@ -58,6 +58,8 @@ func (h *workManagementHandlers) register(g *gin.Engine) {
 	g.POST("/api/work-management/connections/:id/sync", h.syncNow)
 	g.GET("/api/work-management/connections/:id/field-mappings", h.fieldMappings)
 	g.PUT("/api/work-management/connections/:id/field-mappings", h.fieldMappings)
+	g.GET("/api/work-management/connections/:id/fields/preview", h.fieldProvisionPreview)
+	g.POST("/api/work-management/connections/:id/fields/provision", h.fieldProvision)
 	g.GET("/api/work-management/connections/:id/status-mappings", h.statusMappings)
 	g.PUT("/api/work-management/connections/:id/status-mappings", h.statusMappings)
 }
@@ -248,6 +250,10 @@ func (h *workManagementHandlers) syncNow(c *gin.Context) {
 		respond(c, err)
 		return
 	}
+	if len(mappings) == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "尚未初始化表结构，请先在系统配置中识别并确认规范字段"})
+		return
+	}
 	if err := domain.ValidateManagementFieldMappings(mappings); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -374,6 +380,68 @@ func (h *workManagementHandlers) fieldMappings(c *gin.Context) {
 	default:
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "method not allowed"})
 	}
+}
+
+func (h *workManagementHandlers) fieldProvisionPreview(c *gin.Context) {
+	if !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "只有平台管理员可以查看表结构"})
+		return
+	}
+	conn, ok := h.loadConnection(c)
+	if !ok {
+		return
+	}
+	fields, err := h.adapter.PreviewFieldProvisioning(c.Request.Context(), conn)
+	if err != nil {
+		c.JSON(workManagementErrorStatus(err), gin.H{"error": workmanagement.UserMessage(err)})
+		return
+	}
+	needs := false
+	for _, field := range fields {
+		if field.Status == domain.ManagementFieldProvisionCreate {
+			needs = true
+			break
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "fields": fields, "needsProvisioning": needs})
+}
+
+func (h *workManagementHandlers) fieldProvision(c *gin.Context) {
+	if !h.platformAdminWrite(c) {
+		return
+	}
+	conn, ok := h.loadConnection(c)
+	if !ok {
+		return
+	}
+	mappings, err := h.adapter.ProvisionFields(c.Request.Context(), conn)
+	if err != nil {
+		c.JSON(workManagementErrorStatus(err), gin.H{"error": workmanagement.UserMessage(err)})
+		return
+	}
+	if err := h.repo.PutManagementFieldMappings(mappings); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	conn.Readiness = domain.ManagementConnectionReadiness{
+		State:     domain.ManagementReadinessUnknown,
+		Message:   "表结构已初始化，请重新执行连接自检",
+		CheckedAt: time.Now().UTC(),
+	}
+	if err := h.repo.PutManagementConnection(conn); err != nil {
+		respond(c, err)
+		return
+	}
+	fields, previewErr := h.adapter.PreviewFieldProvisioning(c.Request.Context(), conn)
+	response := gin.H{
+		"ok":            true,
+		"fieldMappings": mappings,
+		"message":       "表结构已初始化",
+	}
+	if previewErr == nil {
+		response["fields"] = fields
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func (h *workManagementHandlers) statusMappings(c *gin.Context) {

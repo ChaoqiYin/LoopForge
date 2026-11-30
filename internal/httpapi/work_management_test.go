@@ -40,6 +40,16 @@ func (f *fakeWorkManagementFeishu) handler(w http.ResponseWriter, r *http.Reques
 		f.tokenCalls++
 		f.mu.Unlock()
 		_, _ = w.Write([]byte(`{"code":0,"msg":"ok","tenant_access_token":"tenant-token","expire":7200}`))
+	case strings.HasSuffix(r.URL.Path, "/fields") && r.Method == http.MethodPost:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		name, _ := body["field_name"].(string)
+		f.mu.Lock()
+		f.fields = append(f.fields, name)
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "ok", "data": map[string]any{
+			"field": map[string]any{"field_id": "fld-" + name, "field_name": name, "type": 1},
+		}})
 	case strings.HasSuffix(r.URL.Path, "/fields"):
 		f.mu.Lock()
 		names := append([]string(nil), f.fields...)
@@ -300,12 +310,6 @@ func TestWorkManagementRejectsInvalidConfiguration(t *testing.T) {
 	}
 }
 
-const requiredFieldMappings = `{"fieldMappings":[
- {"field":"business_key","externalFieldName":"业务编号"},
- {"field":"title","externalFieldName":"标题"},
- {"field":"status","externalFieldName":"状态"}
-]}`
-
 func TestWorkManagementSyncEntryValidatesConnection(t *testing.T) {
 	fake := &fakeWorkManagementFeishu{}
 	fake.setFields("业务编号", "标题", "状态")
@@ -329,11 +333,16 @@ func TestWorkManagementSyncEntryValidatesConnection(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := s.request(t, "demo-owner", http.MethodPost, "/api/work-management/connections/"+connectionID+"/sync", ""); rec.Code != http.StatusBadRequest {
+	if rec := s.request(t, "demo-owner", http.MethodPost, "/api/work-management/connections/"+connectionID+"/sync", ""); rec.Code != http.StatusConflict {
 		t.Fatalf("sync without mappings = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections/"+connectionID+"/field-mappings", requiredFieldMappings); rec.Code != http.StatusOK {
-		t.Fatalf("field mappings = %d %s", rec.Code, rec.Body.String())
+	// 表结构由连接自检/识别自动补齐，不再手工维护字段映射。
+	rec = s.request(t, "demo-owner", http.MethodPost, "/api/work-management/connections/"+connectionID+"/fields/provision", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("provision fields = %d %s", rec.Code, rec.Body.String())
+	}
+	if mappings, _ := decodeWorkManagementResponse(t, rec)["fieldMappings"].([]any); len(mappings) == 0 {
+		t.Fatalf("provision must persist canonical mappings: %s", rec.Body.String())
 	}
 	rec = s.request(t, "demo-owner", http.MethodPost, "/api/work-management/connections/"+connectionID+"/sync", "")
 	if rec.Code != http.StatusOK {

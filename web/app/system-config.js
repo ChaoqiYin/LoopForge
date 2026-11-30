@@ -1,18 +1,6 @@
 // 系统配置：外部工作事项连接、自检、字段/状态映射与立即同步。
 // 复用 T2 已实现的 /api/work-management/* 接口；本页不创建第二套凭证体系，
 // App Secret 仍由「通道管理」里的飞书机器人保存。
-const WM_FIELD_LABELS = {
-  business_key: '业务唯一键（必填）',
-  title: '标题（必填）',
-  status: '外部业务状态（必填）',
-  description: '描述',
-  priority: '优先级',
-  assignee: '负责人',
-  acceptance_criteria: '验收标准',
-  repository: '关联仓库',
-  external_url: '外部链接',
-  project: '覆盖项目',
-};
 const WM_STATUS_ACTIONS = [
   ['start_sop', '启动 SOP'],
   ['ignore', '仅同步 / 忽略'],
@@ -21,7 +9,7 @@ const WM_STATUS_ACTIONS = [
   ['restart', '重启（先取消再派发）'],
   ['writeback', '回写外部状态'],
 ];
-let wmPageState = { loaded: false, connection: null, fieldMappings: [], statusMappings: [], loading: false };
+let wmPageState = { loaded: false, connection: null, fieldMappings: [], fieldPreview: [], fieldPreviewError: '', statusMappings: [], loading: false };
 
 function wmIcon(name, size = 15) {
   return `<svg class="agent-icon harness-icon" data-icon="${escapeHTML(name)}" width="${size}" height="${size}" aria-hidden="true" focusable="false"></svg>`;
@@ -63,12 +51,20 @@ async function loadSystemConfigPage() {
     const list = data?.connections || [];
     wmPageState.connection = list[0] || null;
     wmPageState.fieldMappings = [];
+    wmPageState.fieldPreview = [];
+    wmPageState.fieldPreviewError = '';
     wmPageState.statusMappings = [];
     if (wmPageState.connection?.id) {
       const detail = await api(`/api/work-management/connections/${encodeURIComponent(wmPageState.connection.id)}`, { silent: true });
       wmPageState.connection = detail?.connection || wmPageState.connection;
       wmPageState.fieldMappings = detail?.fieldMappings || [];
       wmPageState.statusMappings = detail?.statusMappings || [];
+      try {
+        const preview = await api(`/api/work-management/connections/${encodeURIComponent(wmPageState.connection.id)}/fields/preview`, { silent: true });
+        wmPageState.fieldPreview = preview?.fields || [];
+      } catch (error) {
+        wmPageState.fieldPreviewError = error.message;
+      }
     }
     wmPageState.loaded = true;
     renderSystemConfigPage();
@@ -130,11 +126,13 @@ function renderSystemConfigPage() {
       </form>
     </section>
 
-    <section class="wm-panel" aria-label="字段映射">
-      <header class="wm-panel-head"><div><h2>字段映射</h2><p>按外部字段名配置。业务唯一键、标题、状态为必填；字段 ID 由服务端缓存。</p></div></header>
-      <form id="wmFieldMappings" class="wm-form">${wmFieldRows()}
-        <div class="wm-actions"><button type="button" class="button primary" data-wm-save-fields${conn.id ? '' : ' disabled'}>保存字段映射</button></div>
-      </form>
+    <section class="wm-panel" aria-label="表结构">
+      <header class="wm-panel-head"><div><h2>表结构</h2><p>绑定后自动识别规范字段；只创建缺失字段，不重命名、不删除已有字段。</p></div></header>
+      <div class="wm-actions">
+        <button type="button" class="button ghost" data-wm-preview-fields${conn.id ? '' : ' disabled'}>识别表结构</button>
+        <button type="button" class="button primary" data-wm-provision-fields${conn.id ? '' : ' disabled'}>确认初始化</button>
+      </div>
+      ${wmFieldPreviewPanel()}
     </section>
 
     <section class="wm-panel" aria-label="状态映射">
@@ -147,13 +145,24 @@ function renderSystemConfigPage() {
   bindSystemConfigActions();
 }
 
-function wmFieldRows() {
-  const rows = new Map((wmPageState.fieldMappings || []).map(row => [row.field, row]));
-  return Object.entries(WM_FIELD_LABELS).map(([field, label]) => {
-    const row = rows.get(field) || {};
-    const required = ['business_key', 'title', 'status'].includes(field);
-    return `<label class="wm-field wm-field-row" data-field="${field}"><span>${escapeHTML(label)}</span><input name="${field}" value="${escapeHTML(row.externalFieldName || '')}" placeholder="${required ? '必填' : '可选'}"${required ? ' required' : ''}></label>`;
+function wmFieldPreviewPanel() {
+  if (!wmPageState.connection?.id) return '<p class="wm-empty">先保存连接，再识别表结构。</p>';
+  if (wmPageState.fieldPreviewError) return wmNotice('无法识别表结构', wmPageState.fieldPreviewError, true);
+  const rows = wmPageState.fieldPreview || [];
+  if (!rows.length) return '<p class="wm-empty">点击「识别表结构」查看将创建或复用的字段。</p>';
+  const items = rows.map(row => {
+    const reuse = row.status === 'reuse';
+    const badge = reuse ? wmBadge('success', '复用', 'check') : wmBadge('neutral', '将创建', 'plus');
+    return `<div class="wm-field-preview-row" data-field="${escapeHTML(row.field)}">
+      <div><b>${escapeHTML(row.name)}</b>${row.required ? '<span class="wm-required">必填</span>' : ''}</div>
+      <div class="wm-field-preview-meta">${badge}${row.externalFieldId ? `<code>${escapeHTML(row.externalFieldId)}</code>` : ''}</div>
+    </div>`;
   }).join('');
+  const needs = rows.some(row => row.status === 'create');
+  const hint = needs
+    ? '确认后会调用飞书 API 创建缺失字段；已有字段不会被重命名或删除。'
+    : '规范字段已齐全，可以直接执行连接自检并同步。';
+  return `<div class="wm-field-preview">${items}</div><p class="wm-hint">${escapeHTML(hint)}</p>`;
 }
 
 function wmStatusRows() {
@@ -189,7 +198,8 @@ function bindSystemConfigActions() {
   form.querySelector('[data-wm-verify]').onclick = verifySystemConfigConnection;
   form.querySelector('[data-wm-sync]').onclick = syncSystemConfigNow;
   form.querySelector('[data-wm-delete]').onclick = deleteSystemConfigConnection;
-  $('#wmFieldMappings')?.querySelector('[data-wm-save-fields]')?.addEventListener('click', saveSystemConfigFields);
+  $('#systemConfigContent')?.querySelector('[data-wm-preview-fields]')?.addEventListener('click', previewSystemConfigFields);
+  $('#systemConfigContent')?.querySelector('[data-wm-provision-fields]')?.addEventListener('click', provisionSystemConfigFields);
   $('#wmStatusMappings')?.querySelector('[data-wm-save-statuses]')?.addEventListener('click', saveSystemConfigStatuses);
   $('#systemConfigContent')?.querySelector('[data-wm-add-status]')?.addEventListener('click', () => {
     const host = $('#wmStatusMappings');
@@ -277,7 +287,7 @@ async function deleteSystemConfigConnection() {
   if (!await afConfirm({ title: '删除连接', message: '删除后停止外部同步与触发，已同步的 Work Item 与执行证据保留。继续？', confirmText: '删除连接', isDanger: true })) return;
   try {
     await api(`/api/work-management/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    wmPageState = { loaded: false, connection: null, fieldMappings: [], statusMappings: [], loading: false };
+    wmPageState = { loaded: false, connection: null, fieldMappings: [], fieldPreview: [], fieldPreviewError: '', statusMappings: [], loading: false };
     toast('连接已删除', 'ok');
     renderSystemConfigPage();
   } catch (error) {
@@ -285,28 +295,51 @@ async function deleteSystemConfigConnection() {
   }
 }
 
-function wmCollectFields() {
-  const connection = wmPageState.connection || {};
-  return $$('#wmFieldMappings [data-field]').map(row => ({
-    connectionId: connection.id || '',
-    tableId: connection.tableId || '',
-    field: row.dataset.field,
-    externalFieldName: row.querySelector('input')?.value.trim() || '',
-  })).filter(row => row.externalFieldName);
-}
-
-async function saveSystemConfigFields() {
+async function previewSystemConfigFields() {
   const id = wmPageState.connection?.id;
   if (!id) return;
+  const button = $('[data-wm-preview-fields]');
+  if (button) button.disabled = true;
   try {
-    const data = await api(`/api/work-management/connections/${encodeURIComponent(id)}/field-mappings`, {
-      method: 'PUT', body: JSON.stringify({ fieldMappings: wmCollectFields() }),
-    });
-    wmPageState.fieldMappings = data?.fieldMappings || wmPageState.fieldMappings;
+    const data = await api(`/api/work-management/connections/${encodeURIComponent(id)}/fields/preview`, { silent: true });
+    wmPageState.fieldPreview = data?.fields || [];
+    wmPageState.fieldPreviewError = '';
     renderSystemConfigPage();
-    toast(data?.warning || '字段映射已保存', data?.warning ? 'warn' : 'ok');
+    toast(data?.needsProvisioning ? '识别完成：有字段需要创建' : '识别完成：规范字段已齐全', data?.needsProvisioning ? 'warn' : 'ok');
+  } catch (error) {
+    wmPageState.fieldPreviewError = error.message;
+    renderSystemConfigPage();
+    toast(error.message, 'err');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function provisionSystemConfigFields() {
+  const id = wmPageState.connection?.id;
+  if (!id) return;
+  const rows = wmPageState.fieldPreview || [];
+  if (!rows.length) {
+    toast('请先识别表结构', 'warn');
+    return;
+  }
+  const missing = rows.filter(row => row.status === 'create');
+  const message = missing.length
+    ? `将在飞书表中创建 ${missing.length} 个字段：${missing.map(row => row.name).join('、')}。已有字段不会被修改。继续？`
+    : '规范字段已齐全，将保存自动映射。继续？';
+  if (!await afConfirm({ title: '初始化表结构', message, confirmText: '确认初始化' })) return;
+  const button = $('[data-wm-provision-fields]');
+  if (button) button.disabled = true;
+  try {
+    const data = await api(`/api/work-management/connections/${encodeURIComponent(id)}/fields/provision`, { method: 'POST' });
+    wmPageState.fieldPreview = data?.fields || [];
+    wmPageState.fieldPreviewError = '';
+    toast(data?.message || '表结构已初始化', 'ok');
+    await loadSystemConfigPage();
   } catch (error) {
     toast(error.message, 'err');
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 

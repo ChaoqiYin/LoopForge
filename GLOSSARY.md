@@ -24,6 +24,14 @@ _Avoid_: source issue, remote ticket
 The stable identifier a table stores for one External Record. A Work Item's identity is `(connection, table, business_key)`, so a copied or recreated record still resolves to the same Work Item.
 _Avoid_: record id, external id (the platform row reference is not stable across copies)
 
+**Canonical Field**:
+A platform-owned semantic field a Work Item projection needs (business key, title, external business status, …), together with its default display name. The external table is brought to this schema instead of being mapped field by field.
+_Avoid_: mapped field, custom column
+
+**Field Provisioning**:
+The confirmed write that creates missing Canonical Fields in an external table, reuses same-named fields, and records the resulting mapping. It never renames, retypes, or deletes an existing field.
+_Avoid_: schema migration, auto-mapping
+
 **Event Inbox**:
 The durable intake table for platform events. Each event is persisted under its unique `event_id` before the platform is acknowledged, then processed asynchronously, in order per record, and idempotently.
 _Avoid_: webhook queue, event log
@@ -37,7 +45,7 @@ The status derived from LoopForge's dispatch, task, and run state. It is never w
 _Avoid_: run status, task status
 
 **Management Connection**:
-A configured link to one external management platform instance: its encrypted application-credential reference, base and table, field mapping, status mapping, default Project, writeback switch and sync cursor.
+A configured link to one external management platform instance: its encrypted application-credential reference, base and table, canonical field mapping, status mapping, default Project, writeback switch and sync cursor.
 _Avoid_: integration, tracker
 
 **Reconciliation**:

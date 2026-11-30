@@ -90,7 +90,7 @@ test('execution center reads formal Work Items and shows external and internal s
     '打开执行详情不能触发本地建单/编辑请求');
 });
 
-test('system configuration saves connection, self-check, sync, and mappings', async (t) => {
+test('system configuration saves connection, self-check, sync, and auto-provisions the table schema', async (t) => {
   const app = await loadApp();
   t.after(app.close);
   const connection = {
@@ -103,6 +103,12 @@ test('system configuration saves connection, self-check, sync, and mappings', as
     { field: 'title', externalFieldName: '标题' },
     { field: 'status', externalFieldName: '状态' },
   ];
+  const fieldPreview = [
+    { field: 'business_key', name: '业务唯一键', required: true, status: 'create' },
+    { field: 'title', name: '标题', required: true, status: 'reuse', externalFieldId: 'fld-title' },
+    { field: 'status', name: '外部业务状态', required: true, status: 'create' },
+    { field: 'description', name: '描述', required: false, status: 'reuse', externalFieldId: 'fld-desc' },
+  ];
   const statusMappings = [
     { externalStatus: '开发中', action: 'start_sop', workflowId: 'flow-1', awaitingApproval: true },
     { externalStatus: '已上线', action: 'ignore' },
@@ -112,7 +118,13 @@ test('system configuration saves connection, self-check, sync, and mappings', as
   app.router.put('/api/work-management/connections', (call) => ({ connection: { ...connection, ...call.body } }));
   app.router.post('/api/work-management/connections/wm-1/verify', { ok: true, readiness: { state: 'ready', message: '自检通过' } });
   app.router.post('/api/work-management/connections/wm-1/sync', { ok: true, accepted: true, sync: { scanned: 3 } });
-  app.router.put('/api/work-management/connections/wm-1/field-mappings', (call) => ({ ok: true, fieldMappings: call.body.fieldMappings }));
+  app.router.get('/api/work-management/connections/wm-1/fields/preview', { ok: true, fields: fieldPreview, needsProvisioning: true });
+  app.router.post('/api/work-management/connections/wm-1/fields/provision', {
+    ok: true,
+    message: '表结构已初始化',
+    fields: fieldPreview.map((row) => ({ ...row, status: 'reuse' })),
+    fieldMappings: fieldMappings.map((row) => ({ ...row, externalFieldName: row.externalFieldName })),
+  });
   app.router.put('/api/work-management/connections/wm-1/status-mappings', (call) => ({ ok: true, statusMappings: call.body.statusMappings }));
   app.router.get('/api/notification-bots', [{ id: 'bot-1', name: '飞书机器人', type: 'feishu', enabled: true }]);
 
@@ -149,13 +161,17 @@ test('system configuration saves connection, self-check, sync, and mappings', as
   await settle(4);
   assert.ok(app.router.calls.some((call) => call.method === 'POST' && call.path === '/api/work-management/connections/wm-1/sync'));
 
-  const fieldForm = app.document.querySelector('#wmFieldMappings');
-  assert.ok(fieldForm.querySelector('[data-field="business_key"] input').value, '必填字段映射必须回填');
-  fieldForm.querySelector('[data-field="business_key"] input').value = '业务编号';
-  fieldForm.querySelector('[data-wm-save-fields]').click();
+  const preview = app.document.querySelector('.wm-field-preview');
+  assert.ok(preview, '表结构必须展示自动识别结果');
+  assert.match(preview.textContent, /业务唯一键/);
+  assert.match(preview.textContent, /将创建/);
+  assert.match(preview.textContent, /复用/);
+  assert.equal(app.document.querySelector('#wmFieldMappings'), null, '手工字段映射表单必须移除');
+  app.evaluate('afConfirm = async () => true;');
+  app.document.querySelector('[data-wm-provision-fields]').click();
   await settle(4);
-  const fieldSave = app.router.calls.find((call) => call.method === 'PUT' && call.path === '/api/work-management/connections/wm-1/field-mappings');
-  assert.ok(fieldSave.body.fieldMappings.some((row) => row.field === 'business_key' && row.externalFieldName === '业务编号'));
+  assert.ok(app.router.calls.some((call) => call.method === 'POST' && call.path === '/api/work-management/connections/wm-1/fields/provision'),
+    '确认初始化必须调用自动补齐字段接口');
 
   const statusForm = app.document.querySelector('#wmStatusMappings');
   assert.ok(statusForm.querySelector('[data-status-row]'), '状态映射必须回填');

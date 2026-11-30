@@ -259,6 +259,117 @@ func (a *FeishuAdapter) ResolveFieldMappings(ctx context.Context, conn domain.Ma
 	return resolved, nil
 }
 
+// PreviewFieldProvisioning reports which canonical Work Item fields already
+// exist and which provisioning would create. It never writes to the table.
+func (a *FeishuAdapter) PreviewFieldProvisioning(ctx context.Context, conn domain.ManagementConnection) ([]domain.ManagementFieldProvision, error) {
+	fields, err := a.listFields(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	return provisionPreview(fields), nil
+}
+
+// ProvisionFields creates the missing canonical fields and returns the full
+// field mapping. Existing same-named fields are reused; nothing is renamed or
+// deleted. The caller stores the returned mapping.
+func (a *FeishuAdapter) ProvisionFields(ctx context.Context, conn domain.ManagementConnection) ([]domain.ManagementFieldMapping, error) {
+	fields, err := a.listFields(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]feishuField, len(fields))
+	for _, field := range fields {
+		byName[strings.TrimSpace(field.name)] = field
+	}
+	canonical := domain.CanonicalWorkItemFields()
+	mappings := make([]domain.ManagementFieldMapping, 0, len(canonical))
+	for _, item := range canonical {
+		field, ok := byName[item.Name]
+		if !ok {
+			field, err = a.createField(ctx, conn, item.Name)
+			if err != nil {
+				return nil, err
+			}
+			byName[item.Name] = field
+		}
+		mappings = append(mappings, domain.ManagementFieldMapping{
+			ConnectionID:      conn.ID,
+			TableID:           conn.TableID,
+			Field:             item.Field,
+			ExternalFieldName: item.Name,
+			ExternalFieldID:   strings.TrimSpace(field.id),
+			ExternalFieldType: strings.TrimSpace(field.fieldType),
+		})
+	}
+	return mappings, nil
+}
+
+func provisionPreview(fields []feishuField) []domain.ManagementFieldProvision {
+	byName := make(map[string]feishuField, len(fields))
+	for _, field := range fields {
+		byName[strings.TrimSpace(field.name)] = field
+	}
+	canonical := domain.CanonicalWorkItemFields()
+	out := make([]domain.ManagementFieldProvision, 0, len(canonical))
+	for _, item := range canonical {
+		row := domain.ManagementFieldProvision{
+			Field:    item.Field,
+			Name:     item.Name,
+			Required: item.Required,
+			Status:   domain.ManagementFieldProvisionCreate,
+		}
+		if field, ok := byName[item.Name]; ok {
+			row.Status = domain.ManagementFieldProvisionReuse
+			row.ExternalFieldID = strings.TrimSpace(field.id)
+			row.ExternalFieldType = strings.TrimSpace(field.fieldType)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func (a *FeishuAdapter) createField(ctx context.Context, conn domain.ManagementConnection, name string) (feishuField, error) {
+	var created feishuField
+	fieldName := name
+	fieldType := 1 // Bitable text: safe for every canonical value.
+	err := a.call(ctx, conn, func(token string, creds feishuCredentials) (int, http.Header, int, string, error) {
+		req := larkbitable.NewCreateAppTableFieldReqBuilder().
+			AppToken(conn.BaseAppToken).
+			TableId(conn.TableID).
+			AppTableField(&larkbitable.AppTableField{FieldName: &fieldName, Type: &fieldType}).
+			Build()
+		resp, err := a.client(creds).Bitable.V1.AppTableField.Create(ctx, req, larkcore.WithTenantAccessToken(token))
+		if err != nil {
+			return 0, nil, 0, "", err
+		}
+		if resp.Data != nil && resp.Data.Field != nil {
+			created = feishuField{
+				id:        stringValue(resp.Data.Field.FieldId),
+				name:      stringValue(resp.Data.Field.FieldName),
+				fieldType: feishuFieldType(resp.Data.Field.Type, resp.Data.Field.UiType),
+			}
+		}
+		return resp.StatusCode, resp.Header, resp.Code, resp.Msg, nil
+	})
+	if err != nil {
+		return feishuField{}, err
+	}
+	if strings.TrimSpace(created.id) == "" || strings.TrimSpace(created.name) == "" {
+		return feishuField{}, adapterError(ErrFeishuRejected, "飞书未返回新字段 %s", name)
+	}
+	return created, nil
+}
+
+func feishuFieldType(fieldType *int, uiType *string) string {
+	if fieldType != nil {
+		return strconv.Itoa(*fieldType)
+	}
+	if uiType != nil {
+		return strings.TrimSpace(*uiType)
+	}
+	return ""
+}
+
 func (a *FeishuAdapter) notReady(err error) domain.ManagementConnectionReadiness {
 	return domain.ManagementConnectionReadiness{
 		State: domain.ManagementReadinessNotReady, Message: UserMessage(err), CheckedAt: a.now().UTC(),
@@ -295,6 +406,9 @@ func (a *FeishuAdapter) fieldMappings(conn domain.ManagementConnection) ([]domai
 	items, err := a.mappings.ManagementFieldMappings(conn.ID, conn.TableID)
 	if err != nil {
 		return nil, adapterError(ErrFieldMapping, "读取字段映射失败：%v", err)
+	}
+	if len(items) == 0 {
+		return nil, adapterError(ErrFieldMapping, "尚未初始化表结构，请先识别并确认规范字段")
 	}
 	if err := domain.ValidateManagementFieldMappings(items); err != nil {
 		return nil, adapterError(ErrFieldMapping, "%s", err.Error())
@@ -465,13 +579,7 @@ func (a *FeishuAdapter) listFields(ctx context.Context, conn domain.ManagementCo
 			if item == nil || item.FieldName == nil {
 				continue
 			}
-			fieldType := ""
-			if item.Type != nil {
-				fieldType = strconv.Itoa(*item.Type)
-			} else if item.UiType != nil {
-				fieldType = strings.TrimSpace(*item.UiType)
-			}
-			out = append(out, feishuField{id: stringValue(item.FieldId), name: *item.FieldName, fieldType: fieldType})
+			out = append(out, feishuField{id: stringValue(item.FieldId), name: *item.FieldName, fieldType: feishuFieldType(item.Type, item.UiType)})
 		}
 		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil || *resp.Data.PageToken == "" {
 			return out, nil
