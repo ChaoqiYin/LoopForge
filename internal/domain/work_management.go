@@ -294,13 +294,23 @@ type ManagementConnectionReadiness struct {
 }
 
 // ManagementConnection is the configured link to one external management
-// platform instance: credentials reference, base/table, default Project,
-// writeback switch, readiness and sync cursor. Field and status mappings are
-// stored separately and keyed by the same (connection, table).
+// platform instance: its own encrypted application credentials, base/table,
+// default Project, writeback switch, readiness and sync cursor. Field and
+// status mappings are stored separately and keyed by the same (connection,
+// table).
 type ManagementConnection struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Platform         string `json:"platform"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	// AppID and AppSecret are the Feishu application credentials owned by this
+	// connection. AppSecret is accepted on save, sealed at rest and never
+	// serialized; readers only see SecretConfigured.
+	AppID            string `json:"appId,omitempty"`
+	AppSecret        string `json:"-"`
+	SecretConfigured bool   `json:"secretConfigured,omitempty"`
+	// BotID is a legacy credential reference kept so connections saved before
+	// credentials moved onto the connection keep working until they are
+	// re-saved with their own App ID and App Secret.
 	BotID            string `json:"botId,omitempty"`
 	BaseAppToken     string `json:"baseAppToken"`
 	TableID          string `json:"tableId"`

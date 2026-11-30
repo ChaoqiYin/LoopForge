@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -20,32 +21,83 @@ import (
 // intake, projection and reconciliation live in the Work Management service.
 type workManagementHandlers struct {
 	*deps
-	adapter *workmanagement.FeishuAdapter
-	service *workmanagement.Service
+	adapter  *workmanagement.FeishuAdapter
+	service  *workmanagement.Service
+	longConn *workmanagement.LongConnectionManager
 }
 
-// newFeishuWorkManagementAdapter binds the Feishu adapter to the existing
-// encrypted notification-Bot credentials. It does not introduce a second
-// credential system: the secret is opened by repo.BotCredential.
+// startLongConnections runs the Bitable event listener on the connection's own
+// credentials. It is skipped for an App ID that an enabled notification Bot
+// already keeps connected.
+func (h *workManagementHandlers) startLongConnections(ctx context.Context) {
+	if h == nil || h.service == nil {
+		return
+	}
+	h.longConn = workmanagement.NewLongConnectionManager(workmanagement.LongConnectionOptions{
+		Connections:    h.repo.ManagementConnections,
+		Credentials:    managementConnectionCredentials(h.repo),
+		RegisterEvents: h.service.RegisterFeishuEvents,
+		SharedAppIDs: func() (map[string]struct{}, error) {
+			bots, err := h.repo.InteractiveNotificationBots()
+			if err != nil {
+				return nil, err
+			}
+			out := map[string]struct{}{}
+			for _, bot := range bots {
+				if bot.ChannelKind() != domain.BotChannelFeishu {
+					continue
+				}
+				if appID := strings.TrimSpace(bot.BotID); appID != "" {
+					out[appID] = struct{}{}
+				}
+			}
+			return out, nil
+		},
+		BaseURL: strings.TrimSpace(os.Getenv("AGENTFLOW_FEISHU_BASE_URL")),
+		Logf:    log.Printf,
+	})
+	h.longConn.Start(ctx)
+}
+
+// newFeishuWorkManagementAdapter binds the Feishu adapter to the Management
+// Connection's own sealed application credentials. The legacy Bot reference is
+// read only when an older connection has not been re-saved yet.
 func newFeishuWorkManagementAdapter(s *repo.Store) *workmanagement.FeishuAdapter {
 	return workmanagement.NewFeishuAdapter(workmanagement.AdapterOptions{
-		BaseURL:  strings.TrimSpace(os.Getenv("AGENTFLOW_FEISHU_BASE_URL")),
-		Mappings: s,
-		Credentials: func(_ context.Context, botConfigID string) (string, string, error) {
-			bot, err := s.NotificationBot(botConfigID)
+		BaseURL:     strings.TrimSpace(os.Getenv("AGENTFLOW_FEISHU_BASE_URL")),
+		Mappings:    s,
+		Credentials: managementConnectionCredentials(s),
+	})
+}
+
+func managementConnectionCredentials(s *repo.Store) workmanagement.CredentialSource {
+	return func(_ context.Context, conn domain.ManagementConnection) (string, string, error) {
+		if strings.TrimSpace(conn.AppID) != "" {
+			secret, err := s.ManagementConnectionSecret(conn.ID)
 			if err != nil {
-				return "", "", errors.New("关联的通知机器人不存在")
+				return "", "", err
 			}
-			if bot.ChannelKind() != domain.BotChannelFeishu {
-				return "", "", errors.New("关联的通知机器人不是飞书渠道")
-			}
-			secret, err := s.BotCredential(botConfigID)
-			if err != nil || strings.TrimSpace(secret) == "" {
+			if strings.TrimSpace(secret) == "" {
 				return "", "", errors.New("飞书应用凭证不可用，请重新填写 App Secret")
 			}
-			return bot.BotID, secret, nil
-		},
-	})
+			return conn.AppID, secret, nil
+		}
+		if strings.TrimSpace(conn.BotID) == "" {
+			return "", "", errors.New("连接未配置飞书应用，请填写 App ID 和 App Secret")
+		}
+		bot, err := s.NotificationBot(conn.BotID)
+		if err != nil {
+			return "", "", errors.New("关联的飞书应用记录不存在")
+		}
+		if bot.ChannelKind() != domain.BotChannelFeishu {
+			return "", "", errors.New("关联的应用记录不是飞书渠道")
+		}
+		secret, err := s.BotCredential(conn.BotID)
+		if err != nil || strings.TrimSpace(secret) == "" {
+			return "", "", errors.New("飞书应用凭证不可用，请重新填写 App Secret")
+		}
+		return bot.BotID, secret, nil
+	}
 }
 
 func (h *workManagementHandlers) register(g *gin.Engine) {
@@ -65,9 +117,14 @@ func (h *workManagementHandlers) register(g *gin.Engine) {
 }
 
 type workManagementConnectionInput struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Platform         string `json:"platform"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	AppID    string `json:"appId"`
+	// AppSecret is write-only. An empty value keeps the stored secret.
+	AppSecret string `json:"appSecret"`
+	// BotID is accepted only for legacy connections that referenced a
+	// notification Bot; new connections must carry their own credentials.
 	BotID            string `json:"botId"`
 	BaseAppToken     string `json:"baseAppToken"`
 	TableID          string `json:"tableId"`
@@ -106,6 +163,8 @@ func (h *workManagementHandlers) saveConnection(c *gin.Context) {
 	}
 	input.Name = strings.TrimSpace(input.Name)
 	input.Platform = strings.TrimSpace(input.Platform)
+	input.AppID = strings.TrimSpace(input.AppID)
+	input.AppSecret = strings.TrimSpace(input.AppSecret)
 	input.BotID = strings.TrimSpace(input.BotID)
 	input.BaseAppToken = strings.TrimSpace(input.BaseAppToken)
 	input.TableID = strings.TrimSpace(input.TableID)
@@ -117,15 +176,6 @@ func (h *workManagementHandlers) saveConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "首期仅支持飞书多维表格连接"})
 		return
 	}
-	bot, err := h.repo.NotificationBot(input.BotID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "关联的通知机器人不存在"})
-		return
-	}
-	if bot.ChannelKind() != domain.BotChannelFeishu {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "关联的通知机器人不是飞书渠道"})
-		return
-	}
 	if _, ok := h.repo.Project(input.DefaultProjectID); !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "默认项目不存在"})
 		return
@@ -134,6 +184,8 @@ func (h *workManagementHandlers) saveConnection(c *gin.Context) {
 		ID:               strings.TrimSpace(input.ID),
 		Name:             input.Name,
 		Platform:         input.Platform,
+		AppID:            input.AppID,
+		AppSecret:        input.AppSecret,
 		BotID:            input.BotID,
 		BaseAppToken:     input.BaseAppToken,
 		TableID:          input.TableID,
@@ -147,9 +199,27 @@ func (h *workManagementHandlers) saveConnection(c *gin.Context) {
 	existing, isUpdate := h.repo.ManagementConnection(conn.ID)
 	if isUpdate {
 		conn.CreatedAt = existing.CreatedAt
-		if sameWorkManagementTarget(existing, conn) {
+		// Keep the legacy reference until the connection is re-saved with its
+		// own App ID and App Secret.
+		if conn.BotID == "" && conn.AppID == "" {
+			conn.BotID = existing.BotID
+		}
+		if conn.AppID != "" {
+			conn.BotID = ""
+		}
+		if err := validateConnectionCredentials(conn, existing, isUpdate); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if sameWorkManagementTarget(existing, conn) && conn.AppSecret == "" {
 			conn.Readiness = existing.Readiness
 			conn.SyncCursor = existing.SyncCursor
+		} else {
+			conn.Readiness = domain.ManagementConnectionReadiness{
+				State:     domain.ManagementReadinessUnknown,
+				Message:   "连接配置已变更，请重新执行连接自检",
+				CheckedAt: time.Now().UTC(),
+			}
 		}
 	} else if others, err := h.repo.ManagementConnections(); err != nil {
 		respond(c, err)
@@ -158,21 +228,56 @@ func (h *workManagementHandlers) saveConnection(c *gin.Context) {
 		// First phase is deliberately single-connection: one base, one table.
 		c.JSON(http.StatusConflict, gin.H{"error": "首期只支持一个外部工作事项连接，请编辑现有连接"})
 		return
+	} else if err := validateConnectionCredentials(conn, domain.ManagementConnection{}, false); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	if err := conn.Validate(); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if err := h.repo.PutManagementConnection(conn); err != nil {
+		if errors.Is(err, repo.ErrCredentialKeyMissing) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": "平台未配置凭据加密密钥，暂时无法保存 App Secret，请联系管理员",
+				"code":  "credential_key_missing",
+			})
+			return
+		}
 		respond(c, err)
 		return
 	}
 	stored, _ := h.repo.ManagementConnection(conn.ID)
+	if h.longConn != nil {
+		// Reconnecting must not hold the save request.
+		go h.longConn.Sync()
+	}
 	c.JSON(http.StatusOK, gin.H{"connection": stored})
 }
 
+// validateConnectionCredentials enforces the write rules for connection-owned
+// application credentials. An older connection may still rely on its legacy
+// BotID reference, but a new or re-keyed App ID always needs a secret this
+// request or from the stored ciphertext.
+func validateConnectionCredentials(conn, existing domain.ManagementConnection, isUpdate bool) error {
+	if strings.TrimSpace(conn.AppID) == "" {
+		if strings.TrimSpace(conn.BotID) == "" {
+			return errors.New("连接必须配置飞书应用 App ID 和 App Secret")
+		}
+		return nil
+	}
+	if strings.TrimSpace(conn.AppSecret) != "" {
+		return nil
+	}
+	if isUpdate && existing.SecretConfigured && strings.TrimSpace(existing.AppID) == strings.TrimSpace(conn.AppID) {
+		return nil
+	}
+	return errors.New("首次配置该 App ID 时必须填写 App Secret")
+}
+
 func sameWorkManagementTarget(a, b domain.ManagementConnection) bool {
-	return strings.TrimSpace(a.BotID) == strings.TrimSpace(b.BotID) &&
+	return strings.TrimSpace(a.AppID) == strings.TrimSpace(b.AppID) &&
+		strings.TrimSpace(a.BotID) == strings.TrimSpace(b.BotID) &&
 		strings.TrimSpace(a.BaseAppToken) == strings.TrimSpace(b.BaseAppToken) &&
 		strings.TrimSpace(a.TableID) == strings.TrimSpace(b.TableID)
 }
@@ -211,6 +316,9 @@ func (h *workManagementHandlers) connection(c *gin.Context) {
 		if err := h.repo.DeleteManagementConnection(id); err != nil {
 			respond(c, err)
 			return
+		}
+		if h.longConn != nil {
+			go h.longConn.Stop(id)
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	default:

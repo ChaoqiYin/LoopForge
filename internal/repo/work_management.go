@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"agentflow/internal/credcrypt"
 	"agentflow/internal/domain"
 
 	"gorm.io/gorm"
@@ -20,14 +21,17 @@ import (
 // The struct itself is declared in repo.go with the other domain repos.
 
 type managementConnectionRow struct {
-	ID               string     `gorm:"column:id;primaryKey;size:64"`
-	Name             string     `gorm:"column:name;size:255"`
-	Platform         string     `gorm:"column:platform;size:32;index"`
-	Enabled          bool       `gorm:"column:enabled"`
-	DefaultProjectID string     `gorm:"column:default_project_id;size:64;index"`
-	Payload          []byte     `gorm:"column:payload;type:json"`
-	Created          *time.Time `gorm:"column:created_at"`
-	Updated          *time.Time `gorm:"column:updated_at"`
+	ID               string `gorm:"column:id;primaryKey;size:64"`
+	Name             string `gorm:"column:name;size:255"`
+	Platform         string `gorm:"column:platform;size:32;index"`
+	Enabled          bool   `gorm:"column:enabled"`
+	DefaultProjectID string `gorm:"column:default_project_id;size:64;index"`
+	// AppSecret holds the sealed connection application secret. It stays out of
+	// the payload JSON so the secret is never serialized with the connection.
+	AppSecret string     `gorm:"column:app_secret;size:1024"`
+	Payload   []byte     `gorm:"column:payload;type:json"`
+	Created   *time.Time `gorm:"column:created_at"`
+	Updated   *time.Time `gorm:"column:updated_at"`
 }
 
 func (managementConnectionRow) TableName() string { return "management_connections" }
@@ -89,6 +93,8 @@ func (row managementConnectionRow) toDomain() (domain.ManagementConnection, erro
 		}
 	}
 	conn.ID, conn.Name, conn.Platform, conn.Enabled, conn.DefaultProjectID = row.ID, row.Name, row.Platform, row.Enabled, row.DefaultProjectID
+	conn.AppSecret = ""
+	conn.SecretConfigured = strings.TrimSpace(row.AppSecret) != ""
 	if row.Created != nil {
 		conn.CreatedAt = row.Created.UTC()
 	}
@@ -148,7 +154,9 @@ func managementMappingID(prefix, connectionID, tableID, key string) string {
 	return prefix + "-" + hexSHA256(raw)[:40]
 }
 
-// PutManagementConnection creates or replaces one Management Connection.
+// PutManagementConnection creates or replaces one Management Connection. An
+// empty AppSecret keeps the stored secret, so editing any other field does not
+// require retyping it.
 func (r *WorkManagementRepo) PutManagementConnection(conn domain.ManagementConnection) error {
 	if err := conn.Validate(); err != nil {
 		return err
@@ -158,7 +166,60 @@ func (r *WorkManagementRepo) PutManagementConnection(conn domain.ManagementConne
 	if existing, ok := r.ManagementConnection(conn.ID); ok && !existing.CreatedAt.IsZero() {
 		created = existing.CreatedAt
 	}
-	return upsert(r.DB, "management_connections", managementConnectionValues(conn, created, now))
+	values := managementConnectionValues(conn, created, now)
+	if secret := strings.TrimSpace(conn.AppSecret); secret != "" {
+		sealed, err := r.sealManagementSecret(conn.ID, secret)
+		if err != nil {
+			return err
+		}
+		values["app_secret"] = sealed
+	}
+	return upsert(r.DB, "management_connections", values)
+}
+
+// ManagementConnectionSecret opens the connection's own application secret.
+// An empty string means the connection predates connection-owned credentials
+// and still uses its legacy BotID reference.
+func (r *WorkManagementRepo) ManagementConnectionSecret(id string) (string, error) {
+	var row managementConnectionRow
+	if err := r.DB.Where("id = ?", strings.TrimSpace(id)).Take(&row).Error; err != nil {
+		return "", err
+	}
+	stored := strings.TrimSpace(row.AppSecret)
+	if stored == "" {
+		return "", nil
+	}
+	if !credcrypt.IsSealed(stored) {
+		return "", fmt.Errorf("Management Connection 凭证未加密")
+	}
+	keyring := r.managementCredentialKeyring()
+	if keyring == nil {
+		return "", ErrCredentialKeyMissing
+	}
+	plain, err := keyring.Open(stored, managementConnectionSecretAAD(row.ID))
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func (r *WorkManagementRepo) sealManagementSecret(id, secret string) (string, error) {
+	keyring := r.managementCredentialKeyring()
+	if keyring == nil {
+		return "", ErrCredentialKeyMissing
+	}
+	return keyring.Seal([]byte(secret), managementConnectionSecretAAD(id))
+}
+
+func (r *WorkManagementRepo) managementCredentialKeyring() *credcrypt.Keyring {
+	if r.users == nil {
+		return nil
+	}
+	return r.users.credentialKeyring()
+}
+
+func managementConnectionSecretAAD(id string) string {
+	return "management-connection|" + strings.TrimSpace(id) + "|app-secret"
 }
 
 // ManagementConnection reads one connection by ID.

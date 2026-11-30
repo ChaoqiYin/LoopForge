@@ -128,8 +128,10 @@ func NewWithNotificationsAndBackground(ctx context.Context, s *repo.Store, e *en
 		h.startSessionJanitor(ctx)
 		h.startAttachmentSweeper(ctx)
 	}, func(server *Server) {
-		// Event intake and reconciliation share the API process lifetime.
+		// Event intake, reconciliation and the connection-owned Bitable long
+		// connection share the API process lifetime.
 		server.workManagement.service.Start(ctx)
+		server.workManagement.startLongConnections(ctx)
 	})
 	return router, bg
 }

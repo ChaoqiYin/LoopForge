@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -96,19 +95,9 @@ func newWorkManagementTestServer(t *testing.T, fake *fakeWorkManagementFeishu) *
 	client := auth.NewClient(auth.Config{SessionSecret: "work-management-test-secret"})
 	d := &deps{repo: store, authClient: client}
 	adapter := workmanagement.NewFeishuAdapter(workmanagement.AdapterOptions{
-		BaseURL:  feishu.URL,
-		Mappings: store,
-		Credentials: func(ctx context.Context, botConfigID string) (string, string, error) {
-			stored, err := store.NotificationBot(botConfigID)
-			if err != nil {
-				return "", "", err
-			}
-			secret, err := store.BotCredential(botConfigID)
-			if err != nil {
-				return "", "", err
-			}
-			return stored.BotID, secret, nil
-		},
+		BaseURL:     feishu.URL,
+		Mappings:    store,
+		Credentials: managementConnectionCredentials(store),
 	})
 	handler := &workManagementHandlers{deps: d, adapter: adapter}
 	g := gin.New()
@@ -152,7 +141,7 @@ func decodeWorkManagementResponse(t *testing.T, rec *httptest.ResponseRecorder) 
 	return body
 }
 
-const validWorkManagementConnection = `{"name":"飞书需求表","platform":"feishu_bitable","botId":"bot-feishu","baseAppToken":"bascn","tableId":"tbl-1","defaultProjectId":"platform","allowWriteback":false,"enabled":true}`
+const validWorkManagementConnection = `{"name":"飞书需求表","platform":"feishu_bitable","appId":"cli_test","appSecret":"app-secret","baseAppToken":"bascn","tableId":"tbl-1","defaultProjectId":"platform","allowWriteback":false,"enabled":true}`
 
 const validFieldMappings = `{"fieldMappings":[
  {"field":"business_key","externalFieldName":"业务编号"},
@@ -185,6 +174,25 @@ func TestWorkManagementConnectionCRUDAndVerify(t *testing.T) {
 	}
 	if allow, ok := connection["allowWriteback"].(bool); !ok || allow {
 		t.Fatalf("writeback must default off: %+v", connection)
+	}
+	if configured, _ := connection["secretConfigured"].(bool); !configured {
+		t.Fatalf("saved secret must be reported as configured: %+v", connection)
+	}
+	if _, leaked := connection["appSecret"]; leaked {
+		t.Fatalf("connection response must never echo the App Secret: %+v", connection)
+	}
+	if connection["appId"] != "cli_test" {
+		t.Fatalf("app id round trip = %+v", connection)
+	}
+	if secret, err := s.store.ManagementConnectionSecret(connectionID); err != nil || secret != "app-secret" {
+		t.Fatalf("stored secret = %q, %v", secret, err)
+	}
+
+	// Editing another field without retyping the secret keeps working.
+	edit := strings.Replace(validWorkManagementConnection, `"enabled":true`, `"id":"`+connectionID+`","enabled":true`, 1)
+	edit = strings.Replace(edit, `"appSecret":"app-secret",`, ``, 1)
+	if rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections", edit); rec.Code != http.StatusOK {
+		t.Fatalf("update without secret = %d %s", rec.Code, rec.Body.String())
 	}
 
 	if rec := s.request(t, "demo-owner", http.MethodGet, "/api/work-management/connections", ""); rec.Code != http.StatusOK ||
@@ -246,6 +254,57 @@ func TestWorkManagementConnectionCRUDAndVerify(t *testing.T) {
 	}
 }
 
+func TestWorkManagementKeepsLegacyBotCredentialsReadable(t *testing.T) {
+	fake := &fakeWorkManagementFeishu{}
+	fake.setFields("业务编号", "标题", "状态", "描述")
+	s := newWorkManagementTestServer(t, fake)
+
+	legacy := `{"name":"旧连接","platform":"feishu_bitable","botId":"bot-feishu","baseAppToken":"bascn","tableId":"tbl-1","defaultProjectId":"platform","enabled":true}`
+	rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections", legacy)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy create = %d %s", rec.Code, rec.Body.String())
+	}
+	connection := decodeWorkManagementResponse(t, rec)["connection"].(map[string]any)
+	if connection["botId"] != "bot-feishu" {
+		t.Fatalf("legacy bot reference must survive: %+v", connection)
+	}
+	if configured, _ := connection["secretConfigured"].(bool); configured {
+		t.Fatalf("legacy connection has no connection-owned secret: %+v", connection)
+	}
+	connectionID := connection["id"].(string)
+	if rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections/"+connectionID+"/field-mappings", validFieldMappings); rec.Code != http.StatusOK {
+		t.Fatalf("field mappings = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = s.request(t, "demo-owner", http.MethodPost, "/api/work-management/connections/"+connectionID+"/verify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy verify = %d %s", rec.Code, rec.Body.String())
+	}
+	fake.mu.Lock()
+	tokens := fake.tokenCalls
+	fake.mu.Unlock()
+	if tokens == 0 {
+		t.Fatal("legacy connection must still exchange its Bot credentials")
+	}
+}
+
+func TestWorkManagementChangingAppIDRequiresSecret(t *testing.T) {
+	fake := &fakeWorkManagementFeishu{}
+	fake.setFields("业务编号", "标题", "状态")
+	s := newWorkManagementTestServer(t, fake)
+
+	rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections", validWorkManagementConnection)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	connectionID := decodeWorkManagementResponse(t, rec)["connection"].(map[string]any)["id"].(string)
+	changed := strings.Replace(validWorkManagementConnection, `{"name"`, `{"id":"`+connectionID+`","name"`, 1)
+	changed = strings.Replace(changed, `"appId":"cli_test"`, `"appId":"cli_other"`, 1)
+	changed = strings.Replace(changed, `"appSecret":"app-secret",`, ``, 1)
+	if rec := s.request(t, "demo-owner", http.MethodPut, "/api/work-management/connections", changed); rec.Code != http.StatusBadRequest {
+		t.Fatalf("app id change without secret = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestWorkManagementVerifyFailureMarksNotReady(t *testing.T) {
 	fake := &fakeWorkManagementFeishu{}
 	fake.setFields("业务编号", "标题")
@@ -285,7 +344,8 @@ func TestWorkManagementRejectsInvalidConfiguration(t *testing.T) {
 		body string
 	}{
 		{"unsupported platform", strings.Replace(validWorkManagementConnection, `"feishu_bitable"`, `"jira"`, 1)},
-		{"missing bot", strings.Replace(validWorkManagementConnection, `"bot-feishu"`, `"bot-missing"`, 1)},
+		{"missing app id", strings.Replace(validWorkManagementConnection, `"appId":"cli_test",`, ``, 1)},
+		{"missing secret for new app id", strings.Replace(validWorkManagementConnection, `"appSecret":"app-secret",`, ``, 1)},
 		{"missing project", strings.Replace(validWorkManagementConnection, `"defaultProjectId":"platform"`, `"defaultProjectId":"project-missing"`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

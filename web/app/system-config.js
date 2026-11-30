@@ -1,6 +1,6 @@
 // 系统配置：外部工作事项连接、自检、字段/状态映射与立即同步。
-// 复用 T2 已实现的 /api/work-management/* 接口；本页不创建第二套凭证体系，
-// App Secret 仍由「通道管理」里的飞书机器人保存。
+// 连接自持飞书应用 App ID / App Secret（Secret 加密保存、只写不回显），
+// 不依赖「通道管理」里的聊天机器人。
 const WM_STATUS_ACTIONS = [
   ['start_sop', '启动 SOP'],
   ['ignore', '仅同步 / 忽略'],
@@ -80,11 +80,6 @@ function wmProjectOptions(selected) {
     `<option value="${escapeHTML(project.id)}"${project.id === selected ? ' selected' : ''}>${escapeHTML(project.name || project.id)}</option>`).join('');
 }
 
-function wmBotOptions(selected) {
-  return (state.data.bots || []).map(bot =>
-    `<option value="${escapeHTML(bot.id)}"${bot.id === selected ? ' selected' : ''}>${escapeHTML(bot.name || bot.id)}</option>`).join('');
-}
-
 function wmWorkflowOptions(selected) {
   const workflows = typeof catalogWorkflows === 'function' ? catalogWorkflows() : (state.data.workflows || []);
   return `<option value="">选择 SOP</option>` + workflows.map(workflow =>
@@ -105,8 +100,9 @@ function renderSystemConfigPage() {
         <label class="wm-field"><span>连接名称</span><input name="name" value="${escapeHTML(conn.name || '飞书需求主表')}" placeholder="例如：飞书需求主表"></label>
         <div class="wm-row">
           <label class="wm-field"><span>平台</span><input name="platform" value="feishu_bitable" readonly></label>
-          <label class="wm-field"><span>飞书应用（通道管理）</span><select name="botId">${wmBotOptions(conn.botId)}</select></label>
+          <label class="wm-field"><span>飞书应用 App ID</span><input name="appId" value="${escapeHTML(conn.appId || '')}" placeholder="cli_…" autocomplete="off"></label>
         </div>
+        <label class="wm-field"><span>飞书应用 App Secret</span><input name="appSecret" type="password" value="" autocomplete="new-password" placeholder="${conn.secretConfigured ? '已配置 · 留空保留，填写则替换' : '填写 App Secret'}"></label>
         <div class="wm-row">
           <label class="wm-field"><span>Base app_token</span><input name="baseAppToken" value="${escapeHTML(conn.baseAppToken || '')}" placeholder="bascn…"></label>
           <label class="wm-field"><span>数据表 table_id</span><input name="tableId" value="${escapeHTML(conn.tableId || '')}" placeholder="tbl…"></label>
@@ -122,7 +118,7 @@ function renderSystemConfigPage() {
           <button type="button" class="button ghost" data-wm-sync${conn.id ? '' : ' disabled'}>立即同步</button>
           <button type="button" class="button danger-outline" data-wm-delete${conn.id ? '' : ' hidden'}>删除连接</button>
         </div>
-        <p class="wm-hint">App Secret 在「通道管理」的飞书机器人里维护；这里只引用已加密保存的凭证。</p>
+        <p class="wm-hint">飞书应用需加入目标 Base 的协作者并授予「可管理」，开通多维表格读写、字段创建和云文档事件订阅，并在开发者后台选择「使用长连接接收事件」。App Secret 加密保存，保存后不再回显。</p>
       </form>
     </section>
 
@@ -227,7 +223,8 @@ function wmConnectionPayload() {
     id: form.elements.id.value,
     name: form.elements.name.value.trim(),
     platform: 'feishu_bitable',
-    botId: form.elements.botId.value,
+    appId: form.elements.appId.value.trim(),
+    appSecret: form.elements.appSecret.value.trim(),
     baseAppToken: form.elements.baseAppToken.value.trim(),
     tableId: form.elements.tableId.value.trim(),
     defaultProjectId: form.elements.defaultProjectId.value,

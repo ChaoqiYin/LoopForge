@@ -1,13 +1,15 @@
 # LoopForge 外部工作事项驱动改造需求文档
 
 **项目名称：** LoopForge External Work Management Architecture  
-**文档版本：** V1.2  
+**文档版本：** V1.3  
 **改造方向：** 外部管理、内部执行、Git 仓库无关  
 **首期管理平台：** 飞书多维表格
 
 > V1.1 对齐外部工作事项驱动 spec 与实现：Work Item 复用 `issues` 作投影；业务状态、执行状态与业务审批分离；飞书长连接事件加对账兜底；仓库级加密服务凭证；存量清理与一次性切换。术语以根目录 `GLOSSARY.md` 为准，关键取舍见 `docs/adr/`。
 >
 > V1.2 取消手工字段映射：绑定连接时先预览表结构，确认后只补齐缺失的规范字段，复用同名字段，不重命名、不改类型、不删除已有字段。见 `docs/adr/0006-auto-provision-canonical-bitable-fields.md`。
+>
+> V1.3 管理连接自持飞书应用 App ID / App Secret，不再依赖「通道管理」里的聊天机器人；企业确认与通知接收人只属于聊天能力。见 `docs/adr/0007-management-connection-owned-credentials.md`。
 
 ---
 
@@ -314,12 +316,14 @@ FeishuWorkManagement
 
 需要支持：
 
-- 复用现有通知 Bot 的加密应用凭证，不新建第二套飞书凭证体系。
+- 连接自持加密的飞书应用 App ID / App Secret，不依赖聊天通知机器人。
+- 飞书应用加入 Base 协作者并授予「可管理」，开通多维表格读写、字段创建、云文档事件订阅权限，并启用长连接接收事件。
 - 单连接配置：base app_token、table_id、默认 Project、允许回写开关、同步游标。
 - 表结构识别、规范字段初始化与状态映射配置。
 - 单条记录读取与分页列举。
 - 外部状态回写（连接级默认关闭）与交付摘要回写。
 - 长连接事件订阅：`drive.file.bitable_record_changed_v1` 与 `drive.file.bitable_field_changed_v1`。
+- 连接用自己的应用凭证维持长连接；同一 App ID 已由通知机器人连接时，复用该连接，避免事件被拆分。
 - 事件先落 Event Inbox 再在 3 秒内 ack，异步处理。
 - 增量对账、全量对账与「立即同步」。
 - API 限流处理：读 20 次/秒、写 50 次/秒，429 按 `x-ogw-ratelimit-reset` 等待。
@@ -928,7 +932,7 @@ Work Item 为只读视图，不提供需求编辑。点击事项进入执行详�
 新增：
 
 - 管理平台连接（单连接）。
-- 飞书应用凭证引用。
+- 飞书应用 App ID / App Secret（加密保存，只写不回显）。
 - 多维表格 base app_token 与 table_id。
 - 表结构识别与规范字段初始化（业务唯一键必填）。
 - 状态映射。
@@ -1018,7 +1022,7 @@ Work Item 为只读视图，不提供需求编辑。点击事项进入执行详�
 
 工作内容：
 
-1. 复用通知 Bot 的加密飞书应用凭证。
+1. 连接级加密飞书应用凭证。
 2. 多维表格连接配置与自检。
 3. 表结构识别、规范字段初始化与状态映射。
 4. 单条记录读取与分页列举。

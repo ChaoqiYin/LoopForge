@@ -45,7 +45,7 @@ The status derived from LoopForge's dispatch, task, and run state. It is never w
 _Avoid_: run status, task status
 
 **Management Connection**:
-A configured link to one external management platform instance: its encrypted application-credential reference, base and table, canonical field mapping, status mapping, default Project, writeback switch and sync cursor.
+A configured link to one external management platform instance: its own encrypted application credentials, base and table, canonical field mapping, status mapping, default Project, writeback switch and sync cursor. It does not depend on a chat Bot.
 _Avoid_: integration, tracker
 
 **Reconciliation**:

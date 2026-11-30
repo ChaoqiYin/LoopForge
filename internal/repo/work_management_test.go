@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/credcrypt"
 	"agentflow/internal/domain"
 )
 
@@ -17,7 +18,7 @@ func TestWorkManagementConnectionAndMappings(t *testing.T) {
 
 	conn := domain.ManagementConnection{
 		ID: "conn-1", Name: "飞书需求表", Platform: domain.ManagementPlatformFeishuBitable,
-		BotID: "bot-1", BaseAppToken: "bascn", TableID: "tbl-1", DefaultProjectID: "proj-1",
+		AppID: "cli_test", AppSecret: "app-secret", BaseAppToken: "bascn", TableID: "tbl-1", DefaultProjectID: "proj-1",
 		Enabled: true,
 	}
 	if err := s.PutManagementConnection(conn); err != nil {
@@ -26,6 +27,28 @@ func TestWorkManagementConnectionAndMappings(t *testing.T) {
 	got, ok := s.ManagementConnection("conn-1")
 	if !ok || got.Name != conn.Name || got.BaseAppToken != conn.BaseAppToken || got.TableID != conn.TableID || !got.Enabled {
 		t.Fatalf("connection round trip = %+v, ok=%v", got, ok)
+	}
+	if got.AppID != "cli_test" || !got.SecretConfigured || got.AppSecret != "" {
+		t.Fatalf("connection credential view = %+v", got)
+	}
+	if secret, err := s.ManagementConnectionSecret("conn-1"); err != nil || secret != "app-secret" {
+		t.Fatalf("opened secret = %q, %v", secret, err)
+	}
+	var raw managementConnectionRow
+	if err := s.DB.Where("id = ?", "conn-1").Take(&raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !credcrypt.IsSealed(raw.AppSecret) || strings.Contains(string(raw.Payload), "app-secret") {
+		t.Fatalf("secret must be sealed and absent from the payload: %q / %s", raw.AppSecret, raw.Payload)
+	}
+	// Editing another field without a new secret keeps the sealed value.
+	conn.AppSecret = ""
+	conn.Name = "飞书需求表 v2"
+	if err := s.PutManagementConnection(conn); err != nil {
+		t.Fatal(err)
+	}
+	if secret, err := s.ManagementConnectionSecret("conn-1"); err != nil || secret != "app-secret" {
+		t.Fatalf("secret after edit = %q, %v", secret, err)
 	}
 	// A writeback pause and its visible reason survive the payload round trip.
 	conn.WritebackPaused = true

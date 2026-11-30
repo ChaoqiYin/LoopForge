@@ -160,9 +160,11 @@ type DeliveryRepo struct {
 }
 
 // WorkManagementRepo owns Management Connections, their field/status mappings
-// and the External Record event inbox.
+// and the External Record event inbox. It reads the credential keyring through
+// UsersRepo so connection application secrets are sealed like Bot secrets.
 type WorkManagementRepo struct {
 	*deps
+	users *UsersRepo
 }
 
 // AnalyticsRepo owns the read-only operational analytics view.
@@ -231,7 +233,7 @@ func newStore(db *gorm.DB) *Store {
 	s.RunnersRepo = &RunnersRepo{deps: d, projects: s.ProjectsRepo}
 	s.RunsRepo = &RunsRepo{deps: d, assistant: s.AssistantRepo, issues: s.IssuesRepo, catalog: s.CatalogRepo, runners: s.RunnersRepo, notifications: s.NotificationsRepo}
 	s.DeliveryRepo = &DeliveryRepo{deps: d, issues: s.IssuesRepo, tasks: s.TasksRepo, catalog: s.CatalogRepo, runs: s.RunsRepo}
-	s.WorkManagementRepo = &WorkManagementRepo{deps: d}
+	s.WorkManagementRepo = &WorkManagementRepo{deps: d, users: s.UsersRepo}
 	s.InsightsRepo = &InsightsRepo{deps: d}
 	s.AnalyticsRepo = &AnalyticsRepo{deps: d, runs: s.RunsRepo, catalog: s.CatalogRepo, delivery: s.DeliveryRepo, issues: s.IssuesRepo, tasks: s.TasksRepo, projects: s.ProjectsRepo, insights: s.InsightsRepo}
 	s.PreviewsRepo = &PreviewsRepo{deps: d}

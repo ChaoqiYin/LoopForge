@@ -205,7 +205,7 @@ func (f *fakeMappingSource) ManagementStatusMappings(connectionID, tableID strin
 func testConnection() domain.ManagementConnection {
 	return domain.ManagementConnection{
 		ID: "conn-1", Name: "飞书需求表", Platform: domain.ManagementPlatformFeishuBitable,
-		BotID: "bot-1", BaseAppToken: "bascn", TableID: "tbl-1", DefaultProjectID: "proj-1",
+		AppID: "cli_test", BaseAppToken: "bascn", TableID: "tbl-1", DefaultProjectID: "proj-1",
 		AllowWriteback: true, Enabled: true,
 	}
 }
@@ -251,7 +251,7 @@ func newTestAdapter(t *testing.T, fake *fakeFeishu, mappings *fakeMappingSource,
 		MaxRetries: 3,
 		Now:        func() time.Time { return now },
 		Sleep:      sleeper.sleep,
-		Credentials: func(context.Context, string) (string, string, error) {
+		Credentials: func(context.Context, domain.ManagementConnection) (string, string, error) {
 			return "cli_test", "app-secret", nil
 		},
 	}
@@ -328,7 +328,7 @@ func TestFeishuValidateConnectionReportsNotReady(t *testing.T) {
 		name     string
 		fields   []domain.ManagementFieldMapping
 		table    map[string]any
-		creds    func(context.Context, string) (string, string, error)
+		creds    func(context.Context, domain.ManagementConnection) (string, string, error)
 		wantIs   error
 		wantText string
 	}{
@@ -350,11 +350,11 @@ func TestFeishuValidateConnectionReportsNotReady(t *testing.T) {
 			name:   "credentials unavailable",
 			fields: standardMappings()[:3],
 			table:  fakeFields("业务编号", "标题", "状态"),
-			creds: func(context.Context, string) (string, string, error) {
-				return "", "", errors.New("通知机器人不存在")
+			creds: func(context.Context, domain.ManagementConnection) (string, string, error) {
+				return "", "", errors.New("飞书应用凭证不可用")
 			},
 			wantIs:   ErrCredentialsUnavailable,
-			wantText: "通知机器人不存在",
+			wantText: "飞书应用凭证不可用",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -94,7 +94,8 @@ test('system configuration saves connection, self-check, sync, and auto-provisio
   const app = await loadApp();
   t.after(app.close);
   const connection = {
-    id: 'wm-1', name: '飞书需求主表', platform: 'feishu_bitable', botId: 'bot-1',
+    id: 'wm-1', name: '飞书需求主表', platform: 'feishu_bitable',
+    appId: 'cli_test', secretConfigured: true,
     baseAppToken: 'bascn', tableId: 'tbl-1', defaultProjectId: 'project-1',
     allowWriteback: false, enabled: true, readiness: { state: 'ready', message: '连接正常' },
   };
@@ -126,12 +127,10 @@ test('system configuration saves connection, self-check, sync, and auto-provisio
     fieldMappings: fieldMappings.map((row) => ({ ...row, externalFieldName: row.externalFieldName })),
   });
   app.router.put('/api/work-management/connections/wm-1/status-mappings', (call) => ({ ok: true, statusMappings: call.body.statusMappings }));
-  app.router.get('/api/notification-bots', [{ id: 'bot-1', name: '飞书机器人', type: 'feishu', enabled: true }]);
 
   app.evaluate(`
     state.data.projects=[{id:'project-1',name:'Atlas',key:'ATL'}];
     state.data.workflows=[{id:'flow-1',projectId:'project-1',name:'Delivery Flow',nodes:[]}];
-    state.data.bots=[{id:'bot-1',name:'飞书机器人',type:'feishu',enabled:true}];
     switchView('systemConfig');
   `);
   await settle(6);
@@ -145,6 +144,10 @@ test('system configuration saves connection, self-check, sync, and auto-provisio
   assert.equal(form.elements.allowWriteback.checked, false);
   assert.match(form.elements.allowWriteback.className, /\bhui-switch\b/,
     '开关必须复用 Harness Switch 视觉语言');
+  assert.equal(form.elements.appId.value, 'cli_test', 'App ID 必须回填');
+  assert.equal(form.elements.appSecret.value, '', '已保存的 Secret 不能回显');
+  assert.match(form.elements.appSecret.placeholder, /已配置/);
+  assert.equal(form.querySelector('[name="botId"]'), null, '连接不再依赖通道管理里的机器人');
 
   form.elements.allowWriteback.checked = true;
   form.querySelector('[data-wm-save]').click();
@@ -152,6 +155,8 @@ test('system configuration saves connection, self-check, sync, and auto-provisio
   const save = app.router.calls.find((call) => call.method === 'PUT' && call.path === '/api/work-management/connections');
   assert.equal(save.body.allowWriteback, true);
   assert.equal(save.body.baseAppToken, 'bascn');
+  assert.equal(save.body.appId, 'cli_test');
+  assert.equal(save.body.appSecret, '', '留空表示保留已保存的 Secret');
 
   app.document.querySelector('[data-wm-verify]').click();
   await settle(4);

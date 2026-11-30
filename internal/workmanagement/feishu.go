@@ -86,10 +86,12 @@ type MappingSource interface {
 	ManagementStatusMappings(connectionID, tableID string) ([]domain.ManagementStatusMapping, error)
 }
 
-// CredentialSource resolves the existing encrypted notification-Bot Feishu
-// application credential: botConfigID is notification_bots.id, and the remote
-// app identity is NotificationBot.BotID.
-type CredentialSource func(ctx context.Context, botConfigID string) (appID, appSecret string, err error)
+// CredentialSource resolves the Feishu application credentials for one
+// Management Connection. A connection normally carries its own App ID and
+// encrypted App Secret; the implementation may fall back to a legacy Bot
+// reference for connections saved before credentials moved onto the
+// connection.
+type CredentialSource func(ctx context.Context, conn domain.ManagementConnection) (appID, appSecret string, err error)
 
 // AdapterOptions configures one Feishu adapter instance.
 type AdapterOptions struct {
@@ -417,13 +419,13 @@ func (a *FeishuAdapter) fieldMappings(conn domain.ManagementConnection) ([]domai
 }
 
 func (a *FeishuAdapter) credentialsFor(ctx context.Context, conn domain.ManagementConnection) (feishuCredentials, error) {
-	if strings.TrimSpace(conn.BotID) == "" {
-		return feishuCredentials{}, adapterError(ErrCredentialsUnavailable, "连接未关联飞书应用，请先在通知机器人中配置飞书应用")
+	if strings.TrimSpace(conn.AppID) == "" && strings.TrimSpace(conn.BotID) == "" {
+		return feishuCredentials{}, adapterError(ErrCredentialsUnavailable, "连接未配置飞书应用，请填写 App ID 和 App Secret")
 	}
 	if a.credentials == nil {
 		return feishuCredentials{}, adapterError(ErrCredentialsUnavailable, "飞书应用凭证来源未配置")
 	}
-	appID, secret, err := a.credentials(ctx, conn.BotID)
+	appID, secret, err := a.credentials(ctx, conn)
 	if err != nil {
 		return feishuCredentials{}, adapterError(ErrCredentialsUnavailable, "飞书应用凭证不可用：%v", err)
 	}
